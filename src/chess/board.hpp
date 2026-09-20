@@ -60,12 +60,12 @@ std::variant<
 >;
 
 struct MoveList { // Should maybe make them private and switch only to get_list()?
-    List<NormalMove, 128> normal_moves;
-    List<CaptureMove, 128> capture_moves;
-    List<CastleMove, 2> castle_moves;
-    List<EnpassantMove, 2> enpassant_moves;
-    List<PromotionMove, 40> promotion_moves;
-    List<PromotionCaptureMove, 56> promotion_capture_moves;
+    StaticList<NormalMove, 128> normal_moves;
+    StaticList<CaptureMove, 128> capture_moves;
+    StaticList<CastleMove, 2> castle_moves;
+    StaticList<EnpassantMove, 2> enpassant_moves;
+    StaticList<PromotionMove, 40> promotion_moves;
+    StaticList<PromotionCaptureMove, 56> promotion_capture_moves;
     template <typename T>
     constexpr auto& get_list();
     template <typename T>
@@ -641,6 +641,7 @@ inline void Board::gen_move_list(MoveList& move_list) const {
         }
     });
 }
+//This name is terrible
 inline void Board::gen_attack_masks(AttackMasks& attack_masks) {
     assert(std::all_of(attack_masks.begin(), attack_masks.end(), [](std::uint64_t mask){
         return mask == 0;
@@ -730,8 +731,8 @@ inline int Board::get_fullmove_counter() const {
 
 inline const ZobristNumbers ZobristNumbers::random(){
     ZobristNumbers numbers;
-    static std::random_device rd;
-    static std::mt19937 mt(rd());
+    //static std::random_device rd;
+    static std::mt19937 mt(112432897);
     static std::uniform_int_distribution<unsigned long long> dis(0, std::numeric_limits<unsigned long long>::max());
     for (std::array<std::uint64_t, 64>& array : numbers.pieces){
         for (std::uint64_t& number : array){

@@ -1,13 +1,14 @@
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <memory>
 #include <vector>
 
 template <typename T, std::size_t s>
-struct List {
+struct StaticList {
     std::array<T, s> array;
     int count;
-    inline List() : count(0){}
+    inline StaticList() : count(0){}
     inline void add(T item){
         assert(count < s);
         array[count++] = item;
@@ -48,4 +49,22 @@ struct DynamicStack { // Uses dynamic memory, should only be used if not allocat
         }
         return stack[i];
     }*/
+};
+struct Spinlock {
+    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+    void wait(){
+        while (flag.test_and_set(std::memory_order_acquire));
+    }
+    void clear(){
+        flag.clear(std::memory_order_release);
+    }
+};
+struct SpinlockGuard {
+    Spinlock &spinlock;
+    SpinlockGuard(Spinlock &spinlock) : spinlock (spinlock){
+        spinlock.wait();
+    }
+    ~SpinlockGuard(){
+        spinlock.clear();
+    }
 };

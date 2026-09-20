@@ -3,12 +3,16 @@
 #include "chess/pieces.hpp"
 #include "chess/search.hpp"
 #include "utils.hpp"
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <chrono>
+#include <thread>
 #include <type_traits>
 #include <variant>
 
@@ -27,8 +31,8 @@ void ids_time_test(int max_depth, int moves, std::ofstream &file){
         std::array<int, 100> node_counts{};
         for (int depth = 1; depth <= max_depth; depth++){
             PVTable new_pv(depth);
-            TranspositionTable& table = board.get_current_player() == Player::white ? wtable : btable;
-            res = search(table, old_pv, new_pv, board, depth, node_counts[depth - 1]);
+            //TranspositionTable& tt = board.get_current_player() == Player::white ? wtable : btable;
+            //res = search(board, table, old_pv, new_pv, depth, node_counts[depth - 1]);
             //std::cout << "now: " << node_counts[depth - 1] << std::endl;
             old_pv = new_pv;
         }
@@ -79,6 +83,101 @@ void ids_time_test(int max_depth, int moves, std::ofstream &file){
 
     //std::cout << "bestmove " << moveany_str(res.move) << " " << res.eval << std::endl;
 }
+struct IDSResult {
+    SearchResult res;
+    int reached_depth;
+    std::chrono::duration<double> time;
+    int node_count;
+};
+// Set max_depth or time to 0 for unlimited.
+IDSResult ids(
+    Board board, TranspositionTable& tt, int num_of_threads,
+    std::optional<int> max_depth = std::nullopt,
+    std::optional<std::chrono::duration<double>> time = std::nullopt
+){
+    std::chrono::high_resolution_clock::time_point begin = std::chrono::high_resolution_clock::now();
+
+    std::mutex res_mutex;
+    SearchResult search_res;
+    PVTable pv_res(0);
+    int node_count_res = 0; 
+    int node_count_last = 0;
+    int reached_depth = 0;
+
+    std::atomic<bool> stop = false;
+
+    if (!max_depth){
+        max_depth = std::numeric_limits<int>::max();
+    }
+    std::thread timer_thread;
+    if (time){
+        timer_thread = std::thread([&begin, &time, &stop](){
+            while (true){
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                std::chrono::high_resolution_clock::time_point now = std::chrono::high_resolution_clock::now();
+                std::chrono::duration<double> elapsed = now - begin;
+                if (elapsed > time || stop.load(std::memory_order_relaxed)){
+                    stop.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+    for (int depth = 1; depth <= max_depth; depth++){
+        int node_count_at_depth = 0;
+        ParallelSearchTable pst;
+        auto single_search = 
+        [&board, &tt, &pst, &pv_res, &depth, &res_mutex, &search_res, &node_count_at_depth, &reached_depth, &stop](){
+            Board board_cpy = board;
+            PVTable pv_res_cpy = pv_res;
+            PVTable new_pv(depth);
+            int node_count = 0;
+            SearchResult res = search(
+                board_cpy, evaluate, tt, pst,
+                pv_res_cpy, new_pv, depth, node_count, stop);
+            if (board.get_current_player() == Player::black){
+                res.eval *= -1;
+            }
+            if (!stop.load()){
+                std::lock_guard<std::mutex> lg(res_mutex);
+                node_count_at_depth += node_count;
+                reached_depth = depth;
+                search_res = res;
+                pv_res = new_pv;
+            }
+        };
+        std::vector<std::thread> threads;
+        for (int i = 0; i < num_of_threads; i++){
+            threads.emplace_back(std::thread(single_search));
+        }
+        for (int i = 0; i < num_of_threads; i++){
+            threads[i].join();
+        }
+        if (depth > 1){
+            float bf = static_cast<float>(node_count_at_depth) / node_count_last;
+            std::cout << "branching factor at depth " << depth << ": " << bf << std::endl;
+        }
+        node_count_last = node_count_at_depth;
+        node_count_res += node_count_at_depth;
+
+        //Stopping if there is no time to reach next depth
+        std::chrono::high_resolution_clock::time_point end = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double> duration = end - begin;
+        if (time && duration > *time / 2){
+            stop.store(true, std::memory_order_relaxed);
+        }
+        if (stop.load()){
+            break;
+        }
+    }
+    stop.store(true);
+    if (timer_thread.joinable()){
+        timer_thread.join();
+    }
+    std::chrono::high_resolution_clock::time_point end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> duration = end - begin;
+    return IDSResult(search_res, reached_depth, duration, node_count_res);
+}
 void listen(){
     TranspositionTable transposition_table;
     std::optional<Board> board; 
@@ -128,24 +227,40 @@ void listen(){
             }
         }
         else if (line == "ucinewgame") {
-            transposition_table = TranspositionTable();
+            transposition_table.clear();
         }
         else if (line.rfind("go", 0) == 0) {
-            int max_depth = 6;
-            PVTable old_pv(0);
-            SearchResult res;
-            for (int depth = 1; depth <= max_depth; depth++){
-                PVTable new_pv(depth);
-                int node_count = 0;
-                res = search(transposition_table, old_pv, new_pv, *board, depth, node_count);
-                if (board->get_current_player() == Player::black){
-                    res.eval = -res.eval;
+            std::istringstream iss(line);
+            std::string token;
+            std::optional<std::chrono::duration<double>> time;
+            while(iss >> token){
+                if (
+                    (board->get_current_player() == Player::white && token == "wtime") ||
+                    (board->get_current_player() == Player::black && token == "btime") 
+                ){
+                    iss >> token;
+                    double time_left = std::stoi(token) / 1000.0f;
+                    time = std::chrono::duration<double>(time_left / 20);
                 }
-                old_pv = new_pv;
+                if (
+                    (board->get_current_player() == Player::white && token == "winc") ||
+                    (board->get_current_player() == Player::black && token == "binc") 
+                ){
+                    iss >> token;
+                    double increment = std::stoi(token) / 1000.0f;
+                    if (time){
+                        *time = *time + std::chrono::duration<double>(increment / 2);
+                    }
+                }
             }
-            std::cout << "bestmove " << move_lan(res.move, true) << " " << res.eval << std::endl;
-            pv_print(old_pv);
-
+            IDSResult res = ids(*board, transposition_table, 6,
+                std::nullopt, time);
+            std::cout << "bestmove " << move_lan(res.res.move, false) <<
+            " " << res.res.eval << std::endl;
+            std::cout << "Reached depth: " << res.reached_depth << std::endl;
+            std::cout << "Time: " << res.time << std::endl;
+            std::cout << "Node count: " << res.node_count << std::endl;
+            //std::cout << most_collisions << "lel\n";
             /*int index = board->get_hash() >> (64 - ZOBRIST_BITS);
             std::cout << moveany_str(transposition_table.table[index].best_move) << std::endl;
             std::cout << transposition_table.table[index].type << std::endl;

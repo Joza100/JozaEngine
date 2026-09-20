@@ -16,7 +16,9 @@ set(SRC_FILES
 
 add_executable(chessenginedebug ${SRC_FILES})
 target_include_directories(chessenginedebug PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(chessenginedebug PRIVATE atomic)
 
 add_executable(chessengine ${SRC_FILES})
 target_include_directories(chessengine PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(chessengine PRIVATE atomic)
 target_compile_definitions(chessengine PRIVATE NDEBUG)

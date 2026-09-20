@@ -1,0 +1,6 @@
+.vscode
+build
+logs
+logs old
+random
+.clangd

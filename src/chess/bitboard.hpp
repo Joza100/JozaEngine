@@ -7,11 +7,19 @@
     for (std::uint64_t tmp = bitboard, ls1b = tmp & -tmp; tmp != 0; tmp = tmp & ~ls1b, ls1b = tmp & -tmp)
 
 
+static inline int bitboard_count_ones(std::uint64_t mask){
+    int count = 0;
+    ITERATE_BITBOARD(mask, _){
+        count++;
+    }
+    return count;
+}
 static inline int bitboard_to_square(std::uint64_t bitboard){
-    assert(bitboard != 0);
+    assert(bitboard != 0 && bitboard_count_ones(bitboard) == 1);
     return __builtin_ctzll(bitboard);
 }
 static inline std::uint64_t square_to_bitboard(int square){
+    assert(square >= 0 && square < 64);
     return 1ull << square;
 }
 
@@ -23,13 +31,6 @@ static inline int file_from_square(int square){
     return square % 8;
 }
 
-static inline int bitboard_count_ones(std::uint64_t mask){
-    int count = 0;
-    ITERATE_BITBOARD(mask, _){
-        count++;
-    }
-    return count;
-}
 static inline bool is_bitboard_square_set(std::uint64_t bitboard, int square) {
     return (bitboard >> square) & 1;
 }

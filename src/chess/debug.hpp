@@ -24,8 +24,8 @@ std::variant<
 void debug_print_illegal_move(const Board& board, MoveAny move_any);
 
 #ifndef NDEBUG
-extern std::string last_move_type;
-extern bool make_or_unmake;
+extern thread_local std::string last_move_type;
+extern thread_local bool make_or_unmake;
 #endif
 void debug_bitboard_set(std::uint64_t bitboard, std::uint64_t position);
 void debug_bitboard_unset(std::uint64_t bitboard, std::uint64_t position);

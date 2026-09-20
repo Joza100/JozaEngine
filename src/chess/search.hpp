@@ -3,45 +3,250 @@
 #include "board.hpp"
 #include "chess/pieces.hpp"
 #include "debug.hpp"
+#include "eval.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
-#include <tuple>
 #include <type_traits>
 #include <variant>
 #include <vector>
 #include <optional>
 
-#define ZOBRIST_BITS 25
-struct TranspositionEntry {
-    std::uint64_t hash;
-    int depth;
-    float eval;
-    enum Type {EXACT, LOWERBOUND, UPPERBOUND} type;
-    MoveAny best_move;
-};
-struct TranspositionTable {
-    std::vector<TranspositionEntry> table;
-    TranspositionTable() : table(std::vector<TranspositionEntry>(1ull << ZOBRIST_BITS)){}
-    void store(TranspositionEntry entry){ // play with later
-        int index = entry.hash >> (64 - ZOBRIST_BITS); 
-        if (table[index].hash == 0){
-            table[index] = entry;
-        }
-        if(entry.depth > table[index].depth){
-            table[index] = entry;
+#define EVAL_MAX 100000
+#define EVAL_MATE 10000
+#define ZOBRIST_BITS 26
+constexpr std::uint64_t TABLE_SIZE = (1ull << ZOBRIST_BITS);
+#define HASH_TO_KEY(hash) (hash & (TABLE_SIZE - 1))
+
+
+#define COMPRESSED_MOVE_TYPE_NORMAL 0
+#define COMPRESSED_MOVE_TYPE_CAPTURE 1
+#define COMPRESSED_MOVE_TYPE_CASTLE 2
+#define COMPRESSED_MOVE_TYPE_ENPASSANT 3
+#define COMPRESSED_MOVE_TYPE_PROMOTION 4
+#define COMPRESSED_MOVE_TYPE_PROMOTION_CAPTURE 5
+
+#define COMPRESSED_MOVE_TYPE_OFFSET 0
+#define COMPRESSED_START_OFFSET 3
+#define COMPRESSED_END_OFFSET 9
+#define COMPRESSED_PIECE_TYPE_OFFSET 15
+#define COMPRESSED_CAPTURED_TYPE_OFFSET 18
+#define COMPRESSED_ROOK_START_OFFSET 15
+#define COMPRESSED_ROOK_END_OFFSET 21
+#define COMPRESSED_ENPASSANT_CAPTURE_OFFSET 15
+#define COMPRESSED_PROMOTION_TYPE_OFFSET 15
+#define COMPRESSED_PROMOTION_CAPTURED_TYPE_OFFSET 18
+struct CompressedMove {
+    std::uint32_t move_data;
+    template <typename move_type>
+    void compress(move_type move){
+        move_data = 0;
+        if constexpr (std::is_same_v<move_type, NormalMove>) {
+            move_data |= COMPRESSED_MOVE_TYPE_NORMAL << COMPRESSED_MOVE_TYPE_OFFSET;     
+            move_data |= bitboard_to_square(move.start) << COMPRESSED_START_OFFSET; 
+            move_data |= bitboard_to_square(move.end) << COMPRESSED_END_OFFSET; 
+            move_data |= static_cast<std::uint8_t>(move.piece_type) << COMPRESSED_PIECE_TYPE_OFFSET; 
+        } else if constexpr (std::is_same_v<move_type, CaptureMove>) {
+            move_data |= COMPRESSED_MOVE_TYPE_CAPTURE << COMPRESSED_MOVE_TYPE_OFFSET;
+            move_data |= bitboard_to_square(move.start) << COMPRESSED_START_OFFSET; 
+            move_data |= bitboard_to_square(move.end) << COMPRESSED_END_OFFSET; 
+            move_data |= static_cast<std::uint8_t>(move.piece_type) << COMPRESSED_PIECE_TYPE_OFFSET; 
+            move_data |= static_cast<std::uint8_t>(move.captured_type) << COMPRESSED_CAPTURED_TYPE_OFFSET; 
+        } else if constexpr (std::is_same_v<move_type, CastleMove>) {
+            move_data |= COMPRESSED_MOVE_TYPE_CASTLE << COMPRESSED_MOVE_TYPE_OFFSET;
+            move_data |= bitboard_to_square(move.start) << COMPRESSED_START_OFFSET; 
+            move_data |= bitboard_to_square(move.end) << COMPRESSED_END_OFFSET; 
+            move_data |= bitboard_to_square(move.rook_start) << COMPRESSED_ROOK_START_OFFSET; 
+            move_data |= bitboard_to_square(move.rook_end) << COMPRESSED_ROOK_END_OFFSET; 
+        } else if constexpr (std::is_same_v<move_type, EnpassantMove>) {
+            move_data |= COMPRESSED_MOVE_TYPE_ENPASSANT << COMPRESSED_MOVE_TYPE_OFFSET;
+            move_data |= bitboard_to_square(move.start) << COMPRESSED_START_OFFSET; 
+            move_data |= bitboard_to_square(move.end) << COMPRESSED_END_OFFSET; 
+            move_data |= bitboard_to_square(move.capture) << COMPRESSED_ENPASSANT_CAPTURE_OFFSET; 
+        } else if constexpr (std::is_same_v<move_type, PromotionMove>) {
+            move_data |= COMPRESSED_MOVE_TYPE_PROMOTION << COMPRESSED_MOVE_TYPE_OFFSET;
+            move_data |= bitboard_to_square(move.start) << COMPRESSED_START_OFFSET; 
+            move_data |= bitboard_to_square(move.end) << COMPRESSED_END_OFFSET; 
+            move_data |= static_cast<std::uint8_t>(move.promotion_type) << COMPRESSED_PROMOTION_TYPE_OFFSET;
+        } else if constexpr (std::is_same_v<move_type, PromotionCaptureMove>) {
+            move_data |= COMPRESSED_MOVE_TYPE_PROMOTION_CAPTURE << COMPRESSED_MOVE_TYPE_OFFSET;
+            move_data |= bitboard_to_square(move.start) << COMPRESSED_START_OFFSET; 
+            move_data |= bitboard_to_square(move.end) << COMPRESSED_END_OFFSET; 
+            move_data |= static_cast<std::uint8_t>(move.promotion_type) << COMPRESSED_PROMOTION_TYPE_OFFSET;
+            move_data |= static_cast<std::uint8_t>(move.captured_type) << COMPRESSED_PROMOTION_CAPTURED_TYPE_OFFSET;
         }
     }
-    std::optional<TranspositionEntry> get(std::uint64_t hash, int depth){
-        assert(depth >= 0);
-        int index = hash >> (64 - ZOBRIST_BITS);
-        if (table[index].hash == hash && table[index].depth >= depth){
-            return table[index];
+    void compress(MoveAny move){
+        std::visit([this](auto&& move){
+            compress(move);
+        }, move);
+    }
+    MoveAny decompress(){
+        int move_type = (move_data >> COMPRESSED_MOVE_TYPE_OFFSET) & 0b111;
+        if (move_type == COMPRESSED_MOVE_TYPE_NORMAL) {
+            NormalMove move;
+            move.start = square_to_bitboard((move_data >> COMPRESSED_START_OFFSET) & 0b111111);
+            move.end = square_to_bitboard((move_data >> COMPRESSED_END_OFFSET) & 0b111111);
+            move.piece_type = static_cast<PieceType>((move_data >> COMPRESSED_PIECE_TYPE_OFFSET) & 0b111);
+            return move;
+        } else if (move_type == COMPRESSED_MOVE_TYPE_CAPTURE) {
+            CaptureMove move;
+            move.start = square_to_bitboard((move_data >> COMPRESSED_START_OFFSET) & 0b111111);
+            move.end = square_to_bitboard((move_data >> COMPRESSED_END_OFFSET) & 0b111111);
+            move.piece_type = static_cast<PieceType>((move_data >> COMPRESSED_PIECE_TYPE_OFFSET) & 0b111);
+            move.captured_type = static_cast<PieceType>((move_data >> COMPRESSED_CAPTURED_TYPE_OFFSET) & 0b111);
+            return move;
+        } else if (move_type == COMPRESSED_MOVE_TYPE_CASTLE) {
+            CastleMove move;
+            move.start = square_to_bitboard((move_data >> COMPRESSED_START_OFFSET) & 0b111111);
+            move.end = square_to_bitboard((move_data >> COMPRESSED_END_OFFSET) & 0b111111);
+            move.rook_start = square_to_bitboard((move_data >> COMPRESSED_ROOK_START_OFFSET) & 0b111111);
+            move.rook_end = square_to_bitboard((move_data >> COMPRESSED_ROOK_END_OFFSET) & 0b111111);
+            return move;
+        } else if (move_type == COMPRESSED_MOVE_TYPE_ENPASSANT) {
+            EnpassantMove move;
+            move.start = square_to_bitboard((move_data >> COMPRESSED_START_OFFSET) & 0b111111);
+            move.end = square_to_bitboard((move_data >> COMPRESSED_END_OFFSET) & 0b111111);
+            move.capture = square_to_bitboard((move_data >> COMPRESSED_ENPASSANT_CAPTURE_OFFSET) & 0b111111);
+            return move;
+        } else if (move_type == COMPRESSED_MOVE_TYPE_PROMOTION) {
+            PromotionMove move;
+            move.start = square_to_bitboard((move_data >> COMPRESSED_START_OFFSET) & 0b111111);
+            move.end = square_to_bitboard((move_data >> COMPRESSED_END_OFFSET) & 0b111111);
+            move.promotion_type = static_cast<PieceType>((move_data >> COMPRESSED_PROMOTION_TYPE_OFFSET) & 0b111);
+            return move;
+        } else if (move_type == COMPRESSED_MOVE_TYPE_PROMOTION_CAPTURE) {
+            PromotionCaptureMove move;
+            move.start = square_to_bitboard((move_data >> COMPRESSED_START_OFFSET) & 0b111111);
+            move.end = square_to_bitboard((move_data >> COMPRESSED_END_OFFSET) & 0b111111);
+            move.promotion_type = static_cast<PieceType>((move_data >> COMPRESSED_PROMOTION_TYPE_OFFSET) & 0b111);
+            move.captured_type = static_cast<PieceType>((move_data >> COMPRESSED_PROMOTION_CAPTURED_TYPE_OFFSET) & 0b111);
+            return move;
+        } 
+        assert(!"Wrong move type in compressed move. Shoudln't be here!");
+        return MoveAny();
+    }
+};
+struct TranspositionEntryData {
+    std::int16_t eval;
+    std::uint8_t depth;
+    enum Type : std::uint8_t {EXACT, LOWERBOUND, UPPERBOUND} type;
+    CompressedMove best_move;
+
+    std::uint64_t sign_hash(std::uint64_t hash){
+        return hash ^ *(reinterpret_cast<std::uint64_t*>(this));
+    }
+    static TranspositionEntryData create(int eval, int depth, TranspositionEntryData::Type type, MoveAny best_move){
+        TranspositionEntryData new_data;
+        new_data.eval = eval;
+        new_data.depth = depth;
+        new_data.type = type;
+        new_data.best_move.compress(best_move);
+        assert(new_data.eval == eval && new_data.depth == depth); //Assuring nothing is lost
+        return new_data;
+    }
+};
+struct TranspositionEntryValid {
+    std::uint64_t hash;
+    TranspositionEntryData data;
+};
+struct TranspositionEntry {
+    std::atomic<std::uint64_t> xored_hash;
+    std::atomic<TranspositionEntryData> data;
+
+    void store (std::uint64_t hash, TranspositionEntryData data){
+        assert(xored_hash.is_always_lock_free && this->data.is_always_lock_free);
+        xored_hash = data.sign_hash(hash);
+        this->data.store(data);
+    }
+    std::optional<TranspositionEntryValid> get_entry_valid(std::uint64_t hash){
+        // Explanation behind this:
+        // At first attempt, it might fail due to a partial read;
+        // After max attempts, if it fails, it's likely due to a collision, then return nothing.
+        int max_attempts = 10;
+        int attempt_count = 0;
+        while (attempt_count < max_attempts){
+            attempt_count++;
+            std::uint64_t xored_hash_loaded = xored_hash.load(std::memory_order_relaxed);
+            TranspositionEntryData data_loaded = data.load(std::memory_order_relaxed);
+            std::uint64_t hash_loaded = data_loaded.sign_hash(xored_hash_loaded);
+            if (hash_loaded == hash){
+                return TranspositionEntryValid(hash_loaded, data_loaded);
+            }
         }
         return std::nullopt;
     }
+    bool is_empty(){
+        return xored_hash.load(std::memory_order_relaxed) == 0;
+    }
 };
+
+struct TranspositionTable {
+private:
+    std::vector<TranspositionEntry> table;
+    std::vector<Spinlock> spinlocks;
+    // This hopes that two moves with the same key will not be searched at the same time..; No idea what this means.
+public:
+    TranspositionTable() 
+    : table(std::vector<TranspositionEntry>(TABLE_SIZE)),
+      spinlocks(std::vector<Spinlock>(TABLE_SIZE)) {}
+    void store_if_not_stopped(std::uint64_t hash, TranspositionEntryData data, std::atomic<bool> &stop){ // play with later
+        if (stop.load()){
+            return;
+        }
+        int index = HASH_TO_KEY(hash); 
+        SpinlockGuard sg(spinlocks[index]);
+        TranspositionEntry &entry = table[index];
+        if (entry.is_empty()){
+            entry.store(hash, data);
+        } else {
+            // Since I'm writing, I took the lock and the read can't be partial.
+            TranspositionEntryData prev_data = entry.data.load();
+            if (prev_data.depth <= data.depth){ // This replaces entries of equal depth allowing new entries later.
+                entry.store(hash, data);
+            }
+        }
+    }
+    std::optional<TranspositionEntryData> get_at_min_depth(std::uint64_t hash, int depth){
+        assert(depth >= 0);
+        int index = HASH_TO_KEY(hash);
+        std::optional<TranspositionEntryValid> entry = table[index].get_entry_valid(hash);
+        if (entry && entry->data.depth >= depth){
+            return entry->data;
+        }
+        return std::nullopt;
+    }
+    void clear(){
+        for (TranspositionEntry &entry : table){
+            entry.xored_hash.store(0ull);
+            entry.data.store(TranspositionEntryData());
+        }
+    }
+};
+/*struct ParallelSearchEntry {
+    std::uint64_t hash;
+    int thread_count;
+};*/
+struct ParallelSearchTable {
+    //All of this is thread safe because ParallelSearchList methods are thread safe.
+    std::vector<std::atomic<int>> table;
+    ParallelSearchTable() : table(std::vector<std::atomic<int>>(1ull << ZOBRIST_BITS)) {}
+    void start_searching(std::uint64_t hash){
+        int index = hash >> (64 - ZOBRIST_BITS); 
+        table[index]++;
+    }
+    void finish_searching(std::uint64_t hash){
+        int index = hash >> (64 - ZOBRIST_BITS); 
+        table[index]--;
+    }
+    bool is_being_searched(std::uint64_t hash){
+        int index = hash >> (64 - ZOBRIST_BITS); 
+        return table[index].load() > 0;
+    }
+};
+
 
 struct PVEntry {
     MoveAny move;  
@@ -73,116 +278,14 @@ public:
         return size;
     }
 };
-static inline std::array<float, 64> mirror_table(std::array<float, 64> table){
-    std::array<float, 64> mirrored;
-    for (int rank = 0; rank < 8; rank++){
-        std::copy(table.begin() + rank * 8,
-        table.begin() + rank * 8 + 8, 
-        mirrored.begin() + 56 - rank * 8);
-    }
-    return mirrored;
-}
 
-static inline constexpr std::array<float, 6> piece_values = {10000, 900, 500, 320, 300, 100};
-static inline std::tuple<float, float> eval_pieces(const Board& board){
-    
-    float white = 0;
-    float black = 0;
-    const static std::array<float, 64> king_table{
-        -30,-40,-40,-50,-50,-40,-40,-30,
-        -30,-40,-40,-50,-50,-40,-40,-30,
-        -30,-40,-40,-50,-50,-40,-40,-30,
-        -30,-40,-40,-50,-50,-40,-40,-30,
-        -20,-30,-30,-40,-40,-30,-30,-20,
-        -10,-20,-20,-20,-20,-20,-20,-10,
-        20, 20,  0,  0,  0,  0, 20, 20,
-        20, 30, 10,  0,  0, 10, 30, 20
-    };
-    const static std::array<float, 64> queen_table{
-        -20,-10,-10, -5, -5,-10,-10,-20,
-        -10,  0,  0,  0,  0,  0,  0,-10,
-        -10,  0,  5,  5,  5,  5,  0,-10,
-        -5,  0,  5,  5,  5,  5,  0, -5,
-        0,  0,  5,  5,  5,  5,  0, -5,
-        -10,  5,  5,  5,  5,  5,  0,-10,
-        -10,  0,  5,  0,  0,  0,  0,-10,
-        -20,-10,-10, -5, -5,-10,-10,-20
-    };
-    const static std::array<float, 64> bishop_table{ 
-        -20,-10,-10,-10,-10,-10,-10,-20,
-        -10,  0,  0,  0,  0,  0,  0,-10,
-        -10,  0,  5, 10, 10,  5,  0,-10,
-        -10,  5,  5, 10, 10,  5,  5,-10,
-        -10,  0, 10, 10, 10, 10,  0,-10,
-        -10, 10, 10, 10, 10, 10, 10,-10,
-        -10,  5,  0,  0,  0,  0,  5,-10,
-        -20,-10,-10,-10,-10,-10,-10,-20,
-    };
-    const static std::array<float, 64> knight_table{
-        -50,-40,-30,-30,-30,-30,-40,-50,
-        -40,-20,  0,  0,  0,  0,-20,-40,
-        -30,  0, 10, 15, 15, 10,  0,-30,
-        -30,  5, 15, 20, 20, 15,  5,-30,
-        -30,  0, 15, 20, 20, 15,  0,-30,
-        -30,  5, 10, 15, 15, 10,  5,-30,
-        -40,-20,  0,  5,  5,  0,-20,-40,
-        -50,-40,-30,-30,-30,-30,-40,-50,
-    };
-    const static std::array<float, 64> rook_table{
-        0,  0,  0,  0,  0,  0,  0,  0,
-        5, 10, 10, 10, 10, 10, 10,  5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        0,  0,  0,  5,  5,  0,  0,  0
-    }; 
-    const static std::array<float, 64> pawn_table{ 
-        0,  0,  0,  0,  0,  0,  0,  0,
-        50, 50, 50, 50, 50, 50, 50, 50,
-        10, 10, 20, 30, 30, 20, 10, 10,
-        5,  5, 10, 25, 25, 10,  5,  5,
-        0,  0,  0, 20, 20,  0,  0,  0,
-        5, -5,-10,  0,  0,-10, -5,  5,
-        5, 10, 10,-20,-20, 10, 10,  5,
-        0,  0,  0,  0,  0,  0,  0,  0
-    };
-    const static std::array<std::array<float, 64>, 6> black_tables{{
-        king_table, queen_table, bishop_table, knight_table, rook_table, pawn_table
-    }};
-    const static std::array<std::array<float, 64>, 6> white_tables{{
-        mirror_table(king_table), mirror_table(queen_table), mirror_table(bishop_table),
-        mirror_table(knight_table), mirror_table(rook_table), mirror_table(pawn_table)
-    }};
-    board.iterate_white_pieces([&white](std::uint64_t bitboard, PieceType piece_type){
-        white += bitboard_count_ones(bitboard) * piece_values[piece_type];
-        ITERATE_BITBOARD(bitboard, ls1b){
-            white += white_tables[piece_type][bitboard_to_square(ls1b)];
-        }
-    });
-    board.iterate_black_pieces([&black](std::uint64_t bitboard, PieceType piece_type){
-        black += bitboard_count_ones(bitboard) * piece_values[piece_type];
-        ITERATE_BITBOARD(bitboard, ls1b){
-            black += black_tables[piece_type][bitboard_to_square(ls1b)];
-        }
-    });
-    return std::make_tuple(white, black);
-}
-
-
-static inline float evaluate(const Board& board){
-    auto [wmat, bmat] = eval_pieces(board);
-    float eval = wmat - bmat;
-    return board.get_current_player() == Player::white ? eval : -eval;
-}
 
 static inline float see(const Board& board, std::uint64_t start, std::uint64_t end, const AttackMasks& attack_masks) {
     assert((board.get_composites()[board.get_current_player()] & (start)) != 0L);
     assert((board.get_composites()[board.get_enemy_player()] & (end)) != 0L);
 
     std::uint64_t attack_mask = attack_masks[bitboard_to_square(end)];
-    float max_eval = -10000;
+    float max_eval = -EVAL_MAX;
     PieceType captured_type = board.enemy_piece_at((end));
     PieceType capturer_type = board.current_piece_at((start));
     float eval = piece_values[captured_type];
@@ -237,7 +340,8 @@ struct SearchResult {
     float eval;
     MoveAny move;
 };
-static inline SearchResult qsearch(Board& board, int& node_count, float alpha, float beta){
+template <typename EvalFuncType>
+static inline SearchResult qsearch(Board& board, EvalFuncType eval_func, int& node_count, float alpha, float beta){
     node_count++;
     if (board.three_fold_repetition() || board.halfmove50()){
         return SearchResult(0, MoveAny());
@@ -246,13 +350,14 @@ static inline SearchResult qsearch(Board& board, int& node_count, float alpha, f
     MoveList move_list;
     board.gen_move_list(move_list);
 
+    float stand_pat = eval_func(board);
     MoveAny best_move;
-    float best_eval = evaluate(board);
+    float best_eval = stand_pat;
     alpha = std::max(best_eval, alpha);
     bool fail_high = false;
     auto process_move = [&](auto&& move) {
         if(board.make_move(move)){
-            float eval = -qsearch(board, node_count, -beta, -alpha).eval;
+            float eval = -qsearch(board, eval_func, node_count, -beta, -alpha).eval;
             if (eval > best_eval){
                 best_eval = eval;
                 best_move = move;
@@ -277,28 +382,39 @@ static inline SearchResult qsearch(Board& board, int& node_count, float alpha, f
     std::sort(move_list.capture_moves.begin(), move_list.capture_moves.end(), mvv_lva);
     for (const CaptureMove& move : move_list.capture_moves){
         if (fail_high) break;
-        if (see(board, move.start, move.end, attack_masks) >= 0){
+        float see_res = see(board, move.start, move.end, attack_masks);
+        float delta = alpha - (stand_pat + see_res);
+        if (delta <= 200 && see_res >= 0){
             process_move(move);
         }
     }
     return SearchResult(best_eval, best_move);
 }
-
-static inline SearchResult search(TranspositionTable &transposition_table, PVTable& old_pv, PVTable& new_pv,
-Board& board, int depth, int& node_count, int ply = 0, float alpha = -100000, float beta = 100000, bool nmp = false){
-    node_count++;
-    if (board.three_fold_repetition() || board.halfmove50()){
+template <typename EvalFuncType>
+static inline SearchResult search (
+    Board& board,
+    EvalFuncType eval_func,
+    TranspositionTable &transposition_table,
+    ParallelSearchTable &parallel_search_table,
+    PVTable& old_pv, PVTable& new_pv,
+    int depth, int& node_count,
+    std::atomic<bool> &stop,
+    int ply = 0, 
+    float alpha = -EVAL_MAX, float beta = EVAL_MAX, bool nmp = false
+){
+    if (stop.load(std::memory_order_relaxed) || board.three_fold_repetition() || board.halfmove50()){
         return SearchResult(0, MoveAny());
     }
+    node_count++;
     // What I'm gonna do with this, I have no idea....
     //static DynamicStack<DefaultCtrPointer<MoveList>> move_lists;
     /*MoveList &move_list = move_lists[max_depth - depth].get();
     move_list.clear();*/
     MoveAny pv_move = old_pv.get_if_legal(ply, board.get_hash());
     MoveAny tt_move;
-    std::optional<TranspositionEntry> tt = transposition_table.get(board.get_hash(), depth);
+    std::optional<TranspositionEntryData> tt = transposition_table.get_at_min_depth(board.get_hash(), depth);
     if (tt) {
-        if (tt->type == TranspositionEntry::EXACT){
+        if (tt->type == TranspositionEntryData::EXACT){
             // Written to avoid draws by checking transposition table and missing repetition or 50moverule.
             // This is questionable, maybe there's a better way. Searching 2 depth deep to find draw
             bool is_draw = false;
@@ -328,19 +444,18 @@ Board& board, int depth, int& node_count, int ply = 0, float alpha = -100000, fl
                     board.unmake_move(move);   
                 }
                 
-            }, tt->best_move);
+            }, tt->best_move.decompress());
             if (!is_draw){
-                return SearchResult(tt->eval, tt->best_move);
+                return SearchResult(tt->eval, tt->best_move.decompress());
             }
-        } else if (tt->type == TranspositionEntry::LOWERBOUND || tt->type == TranspositionEntry::UPPERBOUND){
+        } else if (tt->type == TranspositionEntryData::LOWERBOUND || tt->type == TranspositionEntryData::UPPERBOUND){
             if (tt->eval >= beta){
-                return SearchResult(tt->eval, tt->best_move);
+                return SearchResult(tt->eval, tt->best_move.decompress());
+            } else {
+                tt_move = tt->best_move.decompress();
             }
-        } else {
-            tt_move = tt->best_move;
-        }
+        } 
     } 
-
 
     //Null move pruning
     //Not sure if I should allow it twice or not, but for now not.
@@ -349,14 +464,14 @@ Board& board, int depth, int& node_count, int ply = 0, float alpha = -100000, fl
         board.get_pieces()[PieceType::rook] == 0ull &&
         board.get_pieces()[PieceType::bishop] == 0ull &&
         board.get_pieces()[PieceType::knight] == 0ull;
-    if (!board.is_in_check() && beta != 100000 && depth > 2 && !nmp && !potential_zugzwang){
+    if (!board.is_in_check() && beta != EVAL_MAX && depth > 2 && !nmp && !potential_zugzwang){
         board.make_nullmove();
-        PVTable dummy{50}; 
-        PVTable dummy2{50}; 
-        float eval = -search(transposition_table, old_pv, new_pv,
-            board, depth - 2, node_count, ply + 1, -beta, -beta + 1, true).eval;
+        //PVTable dummy_new(depth - 2); // When i fix pvs maybe this should be brought back... idk!
+        float eval = -search(board, eval_func, transposition_table, parallel_search_table, old_pv, new_pv,
+            depth - 2, node_count, stop, ply + 1, -beta, -beta + 1, true).eval;
+        // PLYYYYYYYYYYYYYYY!
         board.unmake_nullmove();
-        if (eval >= beta){
+        if (eval > beta){
             return SearchResult(eval, MoveAny());
         }
     }
@@ -365,7 +480,7 @@ Board& board, int depth, int& node_count, int ply = 0, float alpha = -100000, fl
     MoveList move_list;
     board.gen_move_list(move_list);
     
-
+    // Starting a quiescence search if the position is not quiet yet.
     if (depth == 0){
         bool quiet = true;
         auto check_quiet = [&quiet, &board](auto&& move){
@@ -387,9 +502,9 @@ Board& board, int depth, int& node_count, int ply = 0, float alpha = -100000, fl
             check_quiet(move);
         }
         if (quiet) {
-            return SearchResult(evaluate(board), MoveAny());
+            return SearchResult(eval_func(board), MoveAny());
         } else {
-            return qsearch(board, node_count, alpha, beta);
+            return qsearch(board, eval_func, node_count, alpha, beta);
         }
     }
 
@@ -397,37 +512,65 @@ Board& board, int depth, int& node_count, int ply = 0, float alpha = -100000, fl
     bool has_legal_move = false;
 
     MoveAny best_move;
-    float best_eval = -100000;
-
+    float best_eval = -EVAL_MAX;
     bool fail_high = false;
-    auto process_move = [&](auto&& move) {
-        if(board.make_move(move)){
+
+    bool eldest_analyzed = false;
+    StaticList<MoveAny, 50> deferred_moves{};
+
+    constexpr static int lmr_limit = 3;
+    int move_count = 0;
+    auto process_move = [&](auto&& move, bool deferred = false) {
+        if (board.make_move(move)){
+            if (eldest_analyzed && parallel_search_table.is_being_searched(board.get_hash()) && !deferred){
+                deferred_moves.add(move);
+                board.unmake_move(move);
+                return;
+            }
+            parallel_search_table.start_searching(board.get_hash());
             has_legal_move = true;
-            float eval = -search(transposition_table, old_pv, new_pv, board, depth - 1,
-                node_count, ply + 1, -beta, -alpha).eval;
-            if (eval > best_eval){
-                best_eval = eval;
-                best_move = move;
+
+            bool late_move = move_count > lmr_limit && depth >= 2;
+            if (late_move){
+                float eval = -search(board, eval_func, transposition_table, parallel_search_table, 
+                    old_pv, new_pv, depth - 2,
+                    node_count, stop, ply + 1, -(alpha + 1), -alpha).eval;
+                if (eval > alpha){
+                    late_move = false;
+                }
             }
-            alpha = std::max(alpha, best_eval);
-            if (beta <= alpha){
-                TranspositionEntry::Type type = is_white ? TranspositionEntry::LOWERBOUND : TranspositionEntry::UPPERBOUND;
-                transposition_table.store(
-                    TranspositionEntry(hash, depth, best_eval, type, best_move));
-                fail_high = true;
+            if (!late_move){
+                float eval = -search(board, eval_func, transposition_table, parallel_search_table,
+                    old_pv, new_pv, depth - 1,
+                    node_count, stop, ply + 1, -beta, -alpha).eval;
+                if (eval > best_eval){
+                    best_eval = eval;
+                    best_move = move;
+                }
+                alpha = std::max(alpha, best_eval);
+                if (beta <= alpha){
+                    TranspositionEntryData::Type type = 
+                        is_white ? TranspositionEntryData::LOWERBOUND : TranspositionEntryData::UPPERBOUND;
+                    transposition_table.store_if_not_stopped(
+                        hash, TranspositionEntryData::create(best_eval, depth, type, best_move), stop);
+                    fail_high = true;
+                }
             }
+            parallel_search_table.finish_searching(board.get_hash());
+            eldest_analyzed = true;
+            move_count++;
         }
         board.unmake_move(move);
     };
 
-    auto visit = [&](auto&& move) { 
+    auto moveany_visitor = [&](auto&& move) { 
         using type = std::decay_t<decltype(move)>;
         if constexpr (!std::is_same_v<type, std::monostate>){
             process_move(move);
         }
     };
-    std::visit(visit, pv_move);
-    std::visit(visit, tt_move);
+    std::visit(moveany_visitor, pv_move);
+    std::visit(moveany_visitor, tt_move);
 
     for (const PromotionCaptureMove& move : move_list.promotion_capture_moves) {
         if (fail_high) break;
@@ -454,19 +597,32 @@ Board& board, int depth, int& node_count, int ply = 0, float alpha = -100000, fl
         if (fail_high) break;
         process_move(move);
     } 
+    auto deferred_visitor = [&](auto&& move) { 
+        using type = std::decay_t<decltype(move)>;
+        if constexpr (!std::is_same_v<type, std::monostate>){
+            process_move(move, true);
+        }
+    };
+    for (const MoveAny& moveany : deferred_moves){
+        if (fail_high) break;
+        std::visit(deferred_visitor, moveany);
+    }
 
     if (!fail_high){ 
         if (!has_legal_move){ 
             if (board.is_in_check()){
-                return SearchResult(-10000, MoveAny());
+                return SearchResult(-EVAL_MATE, MoveAny());
             } else {
                 return SearchResult(0, MoveAny());
             }
         } 
         if (depth >= 0) {
             new_pv.set_best(depth, best_move, board.get_hash());
-            transposition_table.store(
-                TranspositionEntry(hash, depth, best_eval, TranspositionEntry::EXACT, best_move));
+            transposition_table.store_if_not_stopped(
+                hash,
+                TranspositionEntryData::create(best_eval, depth, TranspositionEntryData::EXACT, best_move),
+                stop
+            );
         }
     }
     return SearchResult(best_eval, best_move);
